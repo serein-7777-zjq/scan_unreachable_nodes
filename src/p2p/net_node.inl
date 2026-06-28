@@ -39,9 +39,12 @@
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/algorithm/string.hpp>
 #include <atomic>
+#include <ctime>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <tuple>
 #include <vector>
 
@@ -70,6 +73,16 @@
 #define NET_MAKE_IP(b1,b2,b3,b4)  ((LPARAM)(((DWORD)(b1)<<24)+((DWORD)(b2)<<16)+((DWORD)(b3)<<8)+((DWORD)(b4))))
 
 #define MIN_WANTED_SEED_NODES 12
+
+namespace {
+  std::mutex g_reach_mtx;
+  void reach_log(const std::string& ip, uint32_t port, uint64_t peer_id, const char* verdict) {
+    std::lock_guard<std::mutex> lk(g_reach_mtx);
+    static std::ofstream f("reachability.csv", std::ios::app);
+    f << (long)time(NULL) << ',' << ip << ',' << port << ',' << peer_id << ',' << verdict << '\n';
+    f.flush();
+  }
+}
 
 static inline boost::asio::ip::address_v4 make_address_v4_from_v6(const boost::asio::ip::address_v6& a)
 {
@@ -2487,13 +2500,15 @@ namespace nodetool
       address = epee::net_utils::network_address{epee::net_utils::ipv6_network_address(ipv6_addr, node_data.my_port)};
     }
     peerid_type pr = node_data.peer_id;
-    bool r = zone.m_net_server.connect_async(ip, port, zone.m_config.m_net_config.ping_connection_timeout, [cb, /*context,*/ address, pr, this](
+    uint32_t myport_l = node_data.my_port;
+    bool r = zone.m_net_server.connect_async(ip, port, zone.m_config.m_net_config.ping_connection_timeout, [cb, /*context,*/ address, pr, myport_l, this](
       const typename net_server::t_connection_context& ping_context,
       const boost::system::error_code& ec)->bool
     {
       if(ec)
       {
         LOG_WARNING_CC(ping_context, "back ping connect failed to " << address.str());
+        reach_log(address.host_str(), myport_l, (uint64_t)pr, "UNREACH_NAT");
         return false;
       }
       COMMAND_PING::request req;
@@ -2705,8 +2720,14 @@ namespace nodetool
         pe.rpc_port = context.m_rpc_port;
         pe.rpc_credits_per_hash = context.m_rpc_credits_per_hash;
         this->m_network_zones.at(context.m_remote_address.get_zone()).m_peerlist.append_with_peer_white(pe);
+        reach_log(context.m_remote_address.host_str(), port_l, (uint64_t)peer_id_l, "REACHABLE");
         LOG_DEBUG_CC(context, "PING SUCCESS " << context.m_remote_address.host_str() << ":" << port_l);
       });
+    }
+    else
+    {
+      const char* v = (azone != epee::net_utils::zone::public_) ? "ANON" : "UNREACH_HIDEPORT";
+      reach_log(context.m_remote_address.host_str(), arg.node_data.my_port, (uint64_t)arg.node_data.peer_id, v);
     }
     
     if (context.support_flags == 0)
